@@ -128,6 +128,13 @@ def build_profile_context():
                 detail += f" / 복용시점: {m['schedule']}"
             lines.append(f"- {detail}")
 
+    records = st.session_state.get("health_records", [])
+    if records:
+        lines.append("\n[건강검진 이력 (업로드한 결과지 분석 요약)]")
+        for r in records:
+            label = r.get("date") or r.get("label") or "검진"
+            lines.append(f"◆ {label}\n{r.get('summary', '').strip()}")
+
     if len(lines) == 1:
         return "[사용자 건강 프로필: 아직 입력된 정보 없음]"
     return "\n".join(lines)
@@ -180,6 +187,44 @@ def ask_gemini(system_role, user_content, temperature=0.5):
         return f"❌ AI 응답 생성 중 오류가 발생했습니다: {str(e)}"
 
 
+def analyze_health_image(image_bytes, mime_type, extra_note=""):
+    """건강검진 결과지 이미지를 Gemini 비전으로 분석하여 요약을 반환"""
+    client = get_client()
+    if client is None:
+        return ("⚠️ Gemini API 키가 설정되지 않았습니다. "
+                "`.env` 파일에 `GEMINI_API_KEY`를 설정해주세요.")
+
+    prompt = f"""당신은 건강검진 결과를 해석해 주는 의료 전문가입니다.
+첨부된 건강검진 결과지 이미지를 읽고 아래 형식으로 한국어로 정리해 주세요.
+
+1. 📅 검진일 / 종류 (읽을 수 있으면)
+2. 📋 주요 검사 수치: 항목명 | 결과값 | 정상범위 | 상태(정상/주의/이상) 를 표로 정리
+3. ⚠️ 정상 범위를 벗어난 항목과 그 의미
+4. 🩺 종합 소견 및 생활습관/추가검진 제안
+
+읽을 수 없는 값은 추측하지 말고 '판독 불가'로 표시하세요.
+{('추가 참고: ' + extra_note) if extra_note else ''}
+
+답변 마지막에 "이 요약은 참고용이며, 정확한 해석은 검진 의료기관·의사와 상담하세요."를 덧붙이세요."""
+
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                temperature=0.2,
+                max_output_tokens=10000,
+                thinking_config=types.ThinkingConfig(thinking_budget=-1),
+            ),
+        )
+        return response.text
+    except Exception as e:  # noqa: BLE001
+        return f"❌ 이미지 분석 중 오류가 발생했습니다: {str(e)}"
+
+
 # ---------------------------------------------------------------------------
 # 세션 상태 초기화
 # ---------------------------------------------------------------------------
@@ -189,6 +234,8 @@ if "medications" not in st.session_state:
     st.session_state.medications = []
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
+if "health_records" not in st.session_state:
+    st.session_state.health_records = []
 
 
 # ---------------------------------------------------------------------------
@@ -276,10 +323,11 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 # 메인 탭 구성
 # ---------------------------------------------------------------------------
-tab_doctor, tab_pharma, tab_meds, tab_chat = st.tabs([
+tab_doctor, tab_pharma, tab_meds, tab_records, tab_chat = st.tabs([
     "🩺 증상 상담 (주치의)",
     "💊 약 정보 (약사)",
     "🗓️ 복약 관리",
+    "🧾 건강검진 분석",
     "💬 건강 대화",
 ])
 
@@ -489,7 +537,90 @@ with tab_meds:
         st.info("아직 등록된 약이 없습니다. 위에서 복용 중인 약을 추가해 보세요.")
 
 
-# ---------------- 탭 4: 건강 대화 ----------------
+# ---------------- 탭 4: 건강검진 분석 ----------------
+with tab_records:
+    st.subheader("🧾 건강검진 결과 분석 & 이력 학습")
+    st.write("건강검진 결과지 이미지를 업로드하면 AI가 수치를 읽어 해석하고, "
+             "**내 건강검진 이력으로 저장**합니다. 저장된 이력은 이후 증상 상담·약 "
+             "상담·복약 검토에 자동으로 반영되어 더 맞춤화된 답변을 제공합니다.")
+    st.caption("※ 모델을 별도로 훈련(파인튜닝)하는 것이 아니라, 이미지를 판독해 "
+               "요약을 현재 세션에 저장하는 방식입니다. 업로드한 이미지는 서버에 "
+               "영구 저장되지 않습니다.")
+
+    uploaded = st.file_uploader(
+        "건강검진 결과지 이미지 업로드",
+        type=["png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=False,
+    )
+    col_r1, col_r2 = st.columns(2)
+    with col_r1:
+        record_date = st.text_input("검진일/라벨 (선택)", placeholder="예: 2026년 국가건강검진")
+    with col_r2:
+        record_note = st.text_input("추가 메모 (선택)", placeholder="예: 공복 채혈, 회사 정기검진")
+
+    if uploaded is not None:
+        st.image(uploaded, caption="업로드한 결과지", use_container_width=True)
+
+    if st.button("🔬 결과 분석하고 이력에 저장", type="primary",
+                 use_container_width=True):
+        if uploaded is None:
+            st.warning("먼저 건강검진 결과지 이미지를 업로드해주세요.")
+        else:
+            image_bytes = uploaded.getvalue()
+            mime = uploaded.type or "image/png"
+            with st.spinner("AI가 검진 결과를 판독하고 있습니다..."):
+                summary = analyze_health_image(image_bytes, mime, record_note)
+            if summary.startswith("⚠️") or summary.startswith("❌"):
+                st.error(summary)
+            else:
+                st.session_state.health_records.append({
+                    "date": record_date.strip(),
+                    "label": uploaded.name,
+                    "note": record_note.strip(),
+                    "summary": summary,
+                    "added_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                })
+                st.success("분석이 완료되어 건강검진 이력에 저장되었습니다! "
+                           "이제 모든 상담에 자동 반영됩니다.")
+                st.markdown(f'<div class="info-card">{summary}</div>',
+                            unsafe_allow_html=True)
+
+    # 저장된 이력 표시
+    records = st.session_state.health_records
+    if records:
+        st.divider()
+        st.markdown(f"#### 📚 저장된 건강검진 이력 ({len(records)}건)")
+        for i, r in enumerate(records):
+            title = r.get("date") or r.get("label") or f"검진 {i + 1}"
+            with st.expander(f"🧾 {title}  ·  분석: {r.get('added_at', '')}"):
+                st.markdown(r.get("summary", ""))
+                if st.button("🗑️ 이 이력 삭제", key=f"del_rec_{i}"):
+                    st.session_state.health_records.pop(i)
+                    st.rerun()
+
+        if len(records) >= 2:
+            if st.button("📈 검진 이력 추이 종합 분석", use_container_width=True):
+                joined = "\n\n".join(
+                    f"[{(r.get('date') or r.get('label'))}]\n{r.get('summary', '')}"
+                    for r in records)
+                system_role = (
+                    "당신은 건강검진 데이터를 추적 관리하는 주치의입니다. 여러 시점의 "
+                    "검진 결과를 비교하여 (1) 수치의 변화 추이(개선/악화), (2) 지속적으로 "
+                    "관리가 필요한 항목, (3) 생활습관 및 추가 검진 제안을 정리하세요."
+                )
+                with st.spinner("검진 이력 추이를 분석하고 있습니다..."):
+                    trend = ask_gemini(
+                        system_role,
+                        f"제 건강검진 이력을 시간순으로 비교 분석해주세요:\n{joined}",
+                        temperature=0.3,
+                    )
+                st.markdown(f'<div class="info-card">{trend}</div>',
+                            unsafe_allow_html=True)
+    else:
+        st.info("아직 저장된 건강검진 이력이 없습니다. 결과지 이미지를 업로드해 보세요.")
+
+
+# ---------------- 탭 5: 건강 대화 ----------------
 with tab_chat:
     st.subheader("💬 건강 대화")
     st.write("건강, 영양, 생활습관, 약 등 무엇이든 편하게 물어보세요.")
